@@ -31,8 +31,8 @@ jobs:
           Write-Host "CommonLibSSE-NG is now at $head"
           if ($head -ne 'ea5d53a6422ac604d8dbfaf245c09775ea8a9445') { throw "CommonLibSSE-NG update failed (still at $head)" }
           if (-not (Test-Path extern/CommonLibSSE-NG/include/REL/IDDB.h)) { throw "New CommonLibSSE-NG files not found" }
-          # Mark this build as 1.0.3 so it can be told apart from the original 1.0.0
-          (Get-Content CMakeLists.txt) -replace 'VERSION 1\.0\.0', 'VERSION 1.0.3' | Set-Content CMakeLists.txt
+          # Mark this build as 1.1.1 so it can be told apart from the original 1.0.0
+          (Get-Content CMakeLists.txt) -replace 'VERSION 1\.0\.0', 'VERSION 1.1.1' | Set-Content CMakeLists.txt
 
       - name: Update dependencies and drop unused includes
         shell: pwsh
@@ -41,7 +41,7 @@ jobs:
           @'
           {
             "name": "attackinputswap",
-            "version-semver": "1.0.1",
+            "version-semver": "1.1.1",
             "dependencies": [
               { "name": "spdlog", "default-features": false, "features": [ "wchar" ] },
               "directxmath",
@@ -62,18 +62,16 @@ jobs:
           # Don't let warnings from the newer library headers fail the build
           (Get-Content cmake/XSEPlugin.cmake) | Where-Object { $_ -notmatch '^\s*/WX\s*$' } | Set-Content cmake/XSEPlugin.cmake
 
-      - name: Use the diagnostic Hooks.cpp (finds the right hook slot, adds logging)
+      - name: Use the updated Hooks.cpp (ProcessButton is vtable slot 6 on 1.7.x)
         shell: pwsh
         run: |
           @'
           #include "Hooks.h"
           #include "Keycode.h"
 
-          #include <atomic>
-
-          // Diagnostic build 1.0.3: finds which AttackBlockHandler vtable slot receives button events
-          // on this game version, applies the swap there, and logs to
-          // Documents\My Games\Skyrim Special Edition\SKSE\AttackInputSwap.log
+          // AttackInputSwap 1.1.1 - updated for Skyrim 1.7.x.
+          // From 1.7.99 on, AttackBlockHandler::ProcessButton sits at vtable slot 6 instead of 4
+          // (confirmed on 1.7.104 with the 1.0.3 diagnostic build).
 
           namespace AttackInputSwap
           {
@@ -81,11 +79,9 @@ jobs:
           	{
           		using Fn = std::uintptr_t (*)(void*, void*, void*);
 
-          		static std::uintptr_t   g_buttonEventVtable = 0;
-          		static std::atomic<int> g_swapSlot{ 99 };  // lowest slot seen receiving ButtonEvents
-          		static std::atomic<int> g_pressesLogged{ 0 };
+          		static Fn             g_original = nullptr;
+          		static std::uintptr_t g_buttonEventVtable = 0;
 
-          		// Reads a pointer-sized value without crashing if the address isn't readable.
           		static bool SafeRead(std::uintptr_t a_addr, std::uintptr_t& a_out)
           		{
           			__try {
@@ -96,6 +92,7 @@ jobs:
           			}
           		}
 
+          		// Only touch events that really are ButtonEvents, in case a future update moves the slot again.
           		static bool IsButtonEvent(void* a_ptr)
           		{
           			const auto addr = reinterpret_cast<std::uintptr_t>(a_ptr);
@@ -106,24 +103,15 @@ jobs:
           			return SafeRead(addr, vtbl) && vtbl == g_buttonEventVtable;
           		}
 
-          		static const char* DeviceName(RE::INPUT_DEVICE a_device)
+          		static bool IsSupportedDevice(RE::INPUT_DEVICE a_device)
           		{
-          			switch (a_device) {
-          			case RE::INPUT_DEVICE::kKeyboard:
-          				return "Keyboard";
-          			case RE::INPUT_DEVICE::kMouse:
-          				return "Mouse";
-          			case RE::INPUT_DEVICE::kGamepad:
-          				return "Gamepad";
-          			default:
-          				return "Other";
-          			}
+          			return a_device == RE::INPUT_DEVICE::kKeyboard || a_device == RE::INPUT_DEVICE::kMouse || a_device == RE::INPUT_DEVICE::kGamepad;
           		}
 
           		static uint32_t GetMappedAttackKey(std::string_view a_event, RE::INPUT_DEVICE a_device)
           		{
           			auto controlMap = RE::ControlMap::GetSingleton();
-          			if (!controlMap) {
+          			if (!controlMap || !IsSupportedDevice(a_device)) {
           				return 0;
           			}
           			const auto raw = controlMap->GetMappedKey(a_event, a_device);
@@ -165,114 +153,54 @@ jobs:
           #endif
           		}
 
-          		static RE::ButtonEvent* SwapInput(RE::ButtonEvent* a_event, int a_slot)
+          		static RE::ButtonEvent* SwapInput(RE::ButtonEvent* a_event)
           		{
           			const RE::INPUT_DEVICE deviceType = a_event->device.get();
-          			RE::ButtonEvent*       mockEvent = nullptr;
-
-          			const auto     userEvents = RE::UserEvents::GetSingleton();
-          			const uint32_t leftKey = GetMappedAttackKey("Left Attack/Block"sv, deviceType);
-          			const uint32_t rightKey = GetMappedAttackKey("Right Attack/Block"sv, deviceType);
-          			const uint32_t idCode = a_event->GetIDCode();
-          			const uint32_t keyCode = GetKeycode(deviceType, idCode);
-
-          			const char* result = "no match (passed on unchanged)";
-          			if (keyCode == rightKey) {
-          				mockEvent = RE::ButtonEvent::Create(deviceType, userEvents->leftAttack, idCode, a_event->Value(), a_event->HeldDuration());
-          				result = "matched Right Attack/Block -> sent as Left Attack/Block";
-          			} else if (keyCode == leftKey) {
-          				mockEvent = RE::ButtonEvent::Create(deviceType, userEvents->rightAttack, idCode, a_event->Value(), a_event->HeldDuration());
-          				result = "matched Left Attack/Block -> sent as Right Attack/Block";
+          			if (!IsSupportedDevice(deviceType)) {
+          				return nullptr;  // e.g. virtual keyboard: leave the event alone
           			}
-
-          			if (g_pressesLogged < 30 && a_event->Value() > 0.0f && a_event->HeldDuration() == 0.0f) {
-          				++g_pressesLogged;
-          				logger::info("slot {} press: device={} idCode={} keyCode={} userEvent='{}' | mapped Left={} Right={} | {}",
-          					a_slot, DeviceName(deviceType), idCode, keyCode, a_event->GetUserEvent().c_str(), leftKey, rightKey, result);
+          			const auto userEvents = RE::UserEvents::GetSingleton();
+          			if (!userEvents) {
+          				return nullptr;
           			}
-          			return mockEvent;
+          			const uint32_t         idCode = a_event->GetIDCode();
+          			const uint32_t         keyCode = GetKeycode(deviceType, idCode);
+
+          			if (keyCode == GetMappedAttackKey("Right Attack/Block"sv, deviceType)) {
+          				return RE::ButtonEvent::Create(deviceType, userEvents->leftAttack, idCode, a_event->Value(), a_event->HeldDuration());
+          			}
+          			if (keyCode == GetMappedAttackKey("Left Attack/Block"sv, deviceType)) {
+          				return RE::ButtonEvent::Create(deviceType, userEvents->rightAttack, idCode, a_event->Value(), a_event->HeldDuration());
+          			}
+          			return nullptr;
           		}
 
-          		template <int N>
-          		struct SlotHook
+          		static std::uintptr_t ProcessButton(void* a_this, void* a_event, void* a_data)
           		{
-          			static inline Fn               original = nullptr;
-          			static inline std::atomic<int> calls{ 0 };
-          			static inline std::atomic<int> buttonCalls{ 0 };
-
-          			static std::uintptr_t thunk(void* a_this, void* a_arg1, void* a_arg2)
-          			{
-          				const int n = ++calls;
-          				if (n == 1) {
-          					logger::info("slot {} called for the first time", N);
+          			if (IsButtonEvent(a_event) && ShouldSwapForEquipped()) {
+          				if (auto mock = SwapInput(static_cast<RE::ButtonEvent*>(a_event))) {
+          					return g_original(a_this, mock, a_data);
           				}
-
-          				if (IsButtonEvent(a_arg1)) {
-          					if (++buttonCalls == 1) {
-          						logger::info("slot {} receives ButtonEvents", N);
-          						int expected = g_swapSlot.load();
-          						while (N < expected && !g_swapSlot.compare_exchange_weak(expected, N)) {}
-          					}
-          					if (N == g_swapSlot.load() && ShouldSwapForEquipped()) {
-          						auto event = static_cast<RE::ButtonEvent*>(a_arg1);
-          						if (auto mock = SwapInput(event, N)) {
-          							return original(a_this, mock, a_arg2);
-          						}
-          					}
-          				}
-          				return original(a_this, a_arg1, a_arg2);
           			}
-
-          			static void Install(REL::Relocation<std::uintptr_t>& a_vtable)
-          			{
-          				original = reinterpret_cast<Fn>(a_vtable.write_vfunc(N, &thunk));
-          				logger::info("hooked slot {} (original at base+0x{:X})", N,
-          					reinterpret_cast<std::uintptr_t>(original) - REL::Module::get().base());
-          			}
-          		};
-
-          		static void LogVtableClass(std::uintptr_t a_vtable)
-          		{
-          			const auto     base = REL::Module::get().base();
-          			std::uintptr_t col = 0;
-          			if (!SafeRead(a_vtable - 8, col) || col < base) {
-          				logger::info("could not read RTTI for vtable");
-          				return;
-          			}
-          			std::uintptr_t typeDescRva = 0;
-          			if (!SafeRead(col + 0xC, typeDescRva)) {
-          				logger::info("could not read RTTI type descriptor");
-          				return;
-          			}
-          			const auto name = reinterpret_cast<const char*>(base + static_cast<std::uint32_t>(typeDescRva) + 0x10);
-          			logger::info("vtable belongs to class: {}", name);
+          			return g_original(a_this, a_event, a_data);
           		}
 
           		void Install()
           		{
-          			spdlog::default_logger()->flush_on(spdlog::level::info);
-          #ifdef ATTACK_INPUT_SWITCH_ALL
-          			logger::info("AttackInputSwap 1.0.3 diagnostic build, mode ALL, game {}", REL::Module::get().version().string());
-          #else
-          			logger::info("AttackInputSwap 1.0.3 diagnostic build, mode TWOHANDED, game {}", REL::Module::get().version().string());
-          #endif
-          			const auto base = REL::Module::get().base();
+          			const auto version = REL::Module::get().version();
+          			const std::size_t slot = version >= REL::Version(1, 7, 0, 0) ? 6 : 4;
 
           			REL::Relocation<std::uintptr_t> buttonVtbl{ RE::VTABLE_ButtonEvent[0] };
           			g_buttonEventVtable = buttonVtbl.address();
-          			logger::info("ButtonEvent vtable at base+0x{:X}", g_buttonEventVtable - base);
-          			LogVtableClass(g_buttonEventVtable);
 
           			REL::Relocation<std::uintptr_t> vtable{ RE::VTABLE_AttackBlockHandler[0] };
-          			logger::info("AttackBlockHandler vtable at base+0x{:X}", vtable.address() - base);
-          			LogVtableClass(vtable.address());
+          			g_original = reinterpret_cast<Fn>(vtable.write_vfunc(slot, &ProcessButton));
 
-          			// Slots 0 and 1 are the destructor and CanProcess; the input functions follow.
-          			SlotHook<2>::Install(vtable);
-          			SlotHook<3>::Install(vtable);
-          			SlotHook<4>::Install(vtable);
-          			SlotHook<5>::Install(vtable);
-          			SlotHook<6>::Install(vtable);
+          #ifdef ATTACK_INPUT_SWITCH_ALL
+          			logger::info("AttackInputSwap 1.1.1 (ALL) hooked AttackBlockHandler slot {} on game {}", slot, version.string());
+          #else
+          			logger::info("AttackInputSwap 1.1.1 (TWOHANDED) hooked AttackBlockHandler slot {} on game {}", slot, version.string());
+          #endif
           		}
           	}
           }
@@ -303,7 +231,7 @@ jobs:
             -DZIP_TO_DIST=OFF `
             "-DCLIB_UTIL_INCLUDE_DIRS=${{ github.workspace }}/src" `
             "-DCMAKE_CXX_FLAGS=/utf-8 /EHsc /MP /W4" `
-            "-DCMAKE_CXX_FLAGS_RELEASE=-DATTACK_INPUT_SWITCH_${{ matrix.variant }}"
+            "-DCMAKE_CXX_FLAGS_RELEASE=/O2 /Ob2 /DNDEBUG -DATTACK_INPUT_SWITCH_${{ matrix.variant }}"
 
       - name: Check the library was not reset by configure
         shell: pwsh
@@ -330,5 +258,5 @@ jobs:
       - name: Upload
         uses: actions/upload-artifact@v4
         with:
-          name: AttackInputSwap-${{ matrix.variant }}-1.7.104
+          name: AttackInputSwap-1.1.1-${{ matrix.variant }}
           path: package/
