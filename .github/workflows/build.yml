@@ -56,6 +56,9 @@ jobs:
           # ClibUtil and SimpleMath are included in the precompiled header but never used
           (Get-Content src/PCH.h) | Where-Object { $_ -notmatch 'ClibUtil/|SimpleMath\.h' } | Set-Content src/PCH.h
 
+          # The new CommonLibSSE-NG no longer defines SKSEAPI (it was only __cdecl, which x64 ignores)
+          (Get-Content src/XSEPlugin.cpp) -replace '\bSKSEAPI\s+', '' | Set-Content src/XSEPlugin.cpp
+
           # Don't let warnings from the newer library headers fail the build
           (Get-Content cmake/XSEPlugin.cmake) | Where-Object { $_ -notmatch '^\s*/WX\s*$' } | Set-Content cmake/XSEPlugin.cmake
 
