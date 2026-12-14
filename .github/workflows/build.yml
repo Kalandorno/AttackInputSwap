@@ -73,6 +73,7 @@ jobs:
           cmake -S . -B build -A x64 `
             "-DCMAKE_TOOLCHAIN_FILE=$env:RUNNER_TEMP/vcpkg/scripts/buildsystems/vcpkg.cmake" `
             -DVCPKG_TARGET_TRIPLET=x64-windows-static-md `
+            -DGIT_SUBMODULE=OFF `
             -DBUILD_SKYRIM=ON `
             -DENABLE_SKYRIM_SE=ON `
             -DENABLE_SKYRIM_AE=ON `
@@ -84,6 +85,13 @@ jobs:
             "-DCLIB_UTIL_INCLUDE_DIRS=${{ github.workspace }}/src" `
             "-DCMAKE_CXX_FLAGS=/utf-8 /EHsc /MP /W4" `
             "-DCMAKE_CXX_FLAGS_RELEASE=-DATTACK_INPUT_SWITCH_${{ matrix.variant }}"
+
+      - name: Check the library was not reset by configure
+        shell: pwsh
+        run: |
+          $head = git -C extern/CommonLibSSE-NG rev-parse HEAD
+          Write-Host "CommonLibSSE-NG after configure: $head"
+          if ($head -ne 'ea5d53a6422ac604d8dbfaf245c09775ea8a9445') { throw "Configure reset CommonLibSSE-NG back to $head" }
 
       - name: Build
         shell: pwsh
