@@ -31,8 +31,8 @@ jobs:
           Write-Host "CommonLibSSE-NG is now at $head"
           if ($head -ne 'ea5d53a6422ac604d8dbfaf245c09775ea8a9445') { throw "CommonLibSSE-NG update failed (still at $head)" }
           if (-not (Test-Path extern/CommonLibSSE-NG/include/REL/IDDB.h)) { throw "New CommonLibSSE-NG files not found" }
-          # Mark this build as 1.0.1 so it can be told apart from the original 1.0.0
-          (Get-Content CMakeLists.txt) -replace 'VERSION 1\.0\.0', 'VERSION 1.0.1' | Set-Content CMakeLists.txt
+          # Mark this build as 1.0.2 so it can be told apart from the original 1.0.0
+          (Get-Content CMakeLists.txt) -replace 'VERSION 1\.0\.0', 'VERSION 1.0.2' | Set-Content CMakeLists.txt
 
       - name: Update dependencies and drop unused includes
         shell: pwsh
@@ -61,6 +61,168 @@ jobs:
 
           # Don't let warnings from the newer library headers fail the build
           (Get-Content cmake/XSEPlugin.cmake) | Where-Object { $_ -notmatch '^\s*/WX\s*$' } | Set-Content cmake/XSEPlugin.cmake
+
+      - name: Use the diagnostic Hooks.cpp (adds logging)
+        shell: pwsh
+        run: |
+          @'
+          #include "Hooks.h"
+          #include "Keycode.h"
+
+          // Diagnostic build: same behaviour as the original, plus logging to
+          // Documents\My Games\Skyrim Special Edition\SKSE\AttackInputSwap.log
+
+          namespace AttackInputSwap
+          {
+          	namespace Hooks
+          	{
+          		static int g_logged = 0;
+          		static constexpr int kMaxLogged = 40;
+
+          		static const char* DeviceName(RE::INPUT_DEVICE a_device)
+          		{
+          			switch (a_device) {
+          			case RE::INPUT_DEVICE::kKeyboard:
+          				return "Keyboard";
+          			case RE::INPUT_DEVICE::kMouse:
+          				return "Mouse";
+          			case RE::INPUT_DEVICE::kGamepad:
+          				return "Gamepad";
+          			default:
+          				return "Other";
+          			}
+          		}
+
+          		uint32_t GetMappedAttackKey(std::string_view a_event, const RE::INPUT_DEVICE& a_device)
+          		{
+          			auto controlMap = RE::ControlMap::GetSingleton();
+          			if (!controlMap) {
+          				return 0;
+          			}
+          			const auto raw = controlMap->GetMappedKey(a_event, a_device);
+          			if (a_device == RE::INPUT_DEVICE::kKeyboard) {
+          				return raw;
+          			} else if (a_device == RE::INPUT_DEVICE::kMouse) {
+          				return raw + KEY_OFFSETS::kTotal;
+          			} else if (a_device == RE::INPUT_DEVICE::kGamepad) {
+          				return GamepadMaskToKeycode(raw);
+          			}
+          			return 0;
+          		}
+
+          		uint32_t GetKeycode(const RE::INPUT_DEVICE& a_device, const uint32_t& a_idCode)
+          		{
+          			if (a_device == RE::INPUT_DEVICE::kKeyboard) {
+          				return a_idCode;
+          			} else if (a_device == RE::INPUT_DEVICE::kMouse) {
+          				return KEY_OFFSETS::kTotal + a_idCode;
+          			} else if (a_device == RE::INPUT_DEVICE::kGamepad) {
+          				return GamepadMaskToKeycode(a_idCode);
+          			}
+          			return 0;
+          		}
+
+          		RE::ButtonEvent* SwapInput(RE::ButtonEvent* a_event)
+          		{
+          			const RE::INPUT_DEVICE deviceType = a_event->device.get();
+          			RE::ButtonEvent*       mockEvent = nullptr;
+
+          			const auto     userEvents = RE::UserEvents::GetSingleton();
+          			const uint32_t leftKey = GetMappedAttackKey("Left Attack/Block"sv, deviceType);
+          			const uint32_t rightKey = GetMappedAttackKey("Right Attack/Block"sv, deviceType);
+          			const uint32_t idCode = a_event->GetIDCode();
+          			const uint32_t keyCode = GetKeycode(deviceType, idCode);
+
+          			const char* result = "no match (event passed on unchanged)";
+          			if (keyCode == rightKey) {
+          				mockEvent = RE::ButtonEvent::Create(deviceType, userEvents->leftAttack, idCode, a_event->Value(), a_event->HeldDuration());
+          				result = "matched Right Attack/Block -> sent as Left Attack/Block";
+          			} else if (keyCode == leftKey) {
+          				mockEvent = RE::ButtonEvent::Create(deviceType, userEvents->rightAttack, idCode, a_event->Value(), a_event->HeldDuration());
+          				result = "matched Left Attack/Block -> sent as Right Attack/Block";
+          			}
+
+          			if (g_logged < kMaxLogged && a_event->Value() > 0.0f && a_event->HeldDuration() == 0.0f) {
+          				++g_logged;
+          				logger::info("press: device={} idCode={} keyCode={} userEvent='{}' | mapped Left={} Right={} | {}",
+          					DeviceName(deviceType), idCode, keyCode, a_event->GetUserEvent().c_str(),
+          					leftKey, rightKey, result);
+          			}
+
+          			return mockEvent;
+          		}
+
+          		void HookAttackBlockHandler::ProcessButton(RE::ButtonEvent* a_event, void* a_data)
+          		{
+          			FnProcessButton fn = fnHash.at(*(uintptr_t*)this);
+
+          			static bool firstCall = true;
+          			if (firstCall) {
+          				firstCall = false;
+          				logger::info("hook called for the first time - the vtable hook is working");
+          			}
+
+          			if (!a_event) {
+          				if (fn) {
+          					(this->*fn)(a_event, a_data);
+          				}
+          				return;
+          			}
+
+          #ifdef ATTACK_INPUT_SWITCH_TWOHANDED
+          			if (const auto& player = RE::PlayerCharacter::GetSingleton()) {
+          				if (const auto& weapon = player->GetEquippedObject(true)) {
+          					if (const auto& weaponForm = weapon->As<RE::TESObjectWEAP>()) {
+          						if (weaponForm->IsBow() || weaponForm->IsCrossbow() || weaponForm->IsTwoHandedAxe() || weaponForm->IsTwoHandedSword()) {
+          							auto mockEvent = SwapInput(a_event);
+          							if (fn) {
+          								(this->*fn)(mockEvent ? mockEvent : a_event, a_data);
+          							}
+          							return;
+          						}
+          					}
+          				}
+          			}
+
+          			if (fn) {
+          				(this->*fn)(a_event, a_data);
+          			}
+          #endif
+
+          #ifdef ATTACK_INPUT_SWITCH_ALL
+          			auto mockEvent = SwapInput(a_event);
+          			if (fn) {
+          				(this->*fn)(mockEvent ? mockEvent : a_event, a_data);
+          			}
+          #endif
+          		}
+
+          		void HookAttackBlockHandler::Hook()
+          		{
+          			REL::Relocation<uintptr_t> vtable{ RE::VTABLE_AttackBlockHandler[0] };
+          			const auto                 base = REL::Module::get().base();
+          			logger::info("AttackBlockHandler vtable at base+0x{:X}", vtable.address() - base);
+
+          			const std::uintptr_t original = vtable.write_vfunc(4, &HookAttackBlockHandler::ProcessButton);
+          			FnProcessButton      fn = stl::unrestricted_cast<FnProcessButton>(original);
+          			fnHash.insert(std::pair<uintptr_t, FnProcessButton>(vtable.address(), fn));
+
+          			logger::info("replaced vtable slot 4; original function at base+0x{:X}", original - base);
+          		}
+
+          		void Install()
+          		{
+          			spdlog::default_logger()->flush_on(spdlog::level::info);
+          #ifdef ATTACK_INPUT_SWITCH_ALL
+          			logger::info("AttackInputSwap 1.0.2 diagnostic build, mode ALL, game {}", REL::Module::get().version().string());
+          #else
+          			logger::info("AttackInputSwap 1.0.2 diagnostic build, mode TWOHANDED, game {}", REL::Module::get().version().string());
+          #endif
+          			HookAttackBlockHandler::Hook();
+          		};
+          	}
+          }
+          '@ | Set-Content -Encoding utf8 src/Hooks.cpp
 
       - name: Set up vcpkg
         shell: pwsh
