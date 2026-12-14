@@ -1,0 +1,96 @@
+# Rebuilds AttackInputSwap against the current CommonLibSSE-NG (which supports Skyrim 1.7.104).
+# Put this file at .github/workflows/build.yml in your fork, then run it from the Actions tab.
+name: Build AttackInputSwap
+
+on:
+  workflow_dispatch:
+  push:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [ALL, TWOHANDED]
+
+    steps:
+      - name: Get the mod's source
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Update CommonLibSSE-NG to a version with 1.7.104 support (release 20.1.0)
+        shell: pwsh
+        run: |
+          git -C extern/CommonLibSSE-NG fetch --depth 1 origin ea5d53a6422ac604d8dbfaf245c09775ea8a9445
+          git -C extern/CommonLibSSE-NG checkout FETCH_HEAD
+          git -C extern/CommonLibSSE-NG submodule update --init --recursive
+
+      - name: Update dependencies and drop unused includes
+        shell: pwsh
+        run: |
+          # Dependencies the new CommonLibSSE-NG needs, from its own vcpkg.json
+          @'
+          {
+            "name": "attackinputswap",
+            "version-semver": "1.0.1",
+            "dependencies": [
+              { "name": "spdlog", "default-features": false, "features": [ "wchar" ] },
+              "directxmath",
+              "directxtk",
+              "rapidcsv",
+              "xbyak"
+            ],
+            "builtin-baseline": "00c5775211f45cd08b37fce0484b4cb940e422ab"
+          }
+          '@ | Set-Content -Encoding utf8 vcpkg.json
+
+          # ClibUtil and SimpleMath are included in the precompiled header but never used
+          (Get-Content src/PCH.h) | Where-Object { $_ -notmatch 'ClibUtil/|SimpleMath\.h' } | Set-Content src/PCH.h
+
+          # Don't let warnings from the newer library headers fail the build
+          (Get-Content cmake/XSEPlugin.cmake) | Where-Object { $_ -notmatch '^\s*/WX\s*$' } | Set-Content cmake/XSEPlugin.cmake
+
+      - name: Set up vcpkg
+        shell: pwsh
+        run: |
+          git clone https://github.com/microsoft/vcpkg "$env:RUNNER_TEMP/vcpkg"
+          & "$env:RUNNER_TEMP/vcpkg/bootstrap-vcpkg.bat" -disableMetrics
+
+      - name: Configure
+        shell: pwsh
+        run: |
+          cmake -S . -B build -A x64 `
+            "-DCMAKE_TOOLCHAIN_FILE=$env:RUNNER_TEMP/vcpkg/scripts/buildsystems/vcpkg.cmake" `
+            -DVCPKG_TARGET_TRIPLET=x64-windows-static-md `
+            -DBUILD_SKYRIM=ON `
+            -DENABLE_SKYRIM_SE=ON `
+            -DENABLE_SKYRIM_AE=ON `
+            -DENABLE_SKYRIM_VR=OFF `
+            -DBUILD_TESTS=OFF `
+            -DSKSE_SUPPORT_XBYAK=ON `
+            -DAUTO_PLUGIN_DEPLOYMENT=OFF `
+            -DZIP_TO_DIST=OFF `
+            "-DCLIB_UTIL_INCLUDE_DIRS=${{ github.workspace }}/src" `
+            "-DCMAKE_CXX_FLAGS=/utf-8 /EHsc /MP /W4" `
+            "-DCMAKE_CXX_FLAGS_RELEASE=-DATTACK_INPUT_SWITCH_${{ matrix.variant }}"
+
+      - name: Build
+        shell: pwsh
+        run: cmake --build build --config Release --parallel
+
+      - name: Package as an MO2-installable mod
+        shell: pwsh
+        run: |
+          $dll = Get-ChildItem build -Recurse -Filter AttackInputSwap.dll | Select-Object -First 1
+          if (-not $dll) { throw "AttackInputSwap.dll was not produced" }
+          New-Item -ItemType Directory -Force package/SKSE/Plugins | Out-Null
+          Copy-Item $dll.FullName package/SKSE/Plugins/
+          Get-ChildItem package -Recurse
+
+      - name: Upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: AttackInputSwap-${{ matrix.variant }}-1.7.104
+          path: package/
